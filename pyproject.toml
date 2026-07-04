@@ -115,6 +115,11 @@ coreml = ["onnxruntime>=1.16"]
 # Multilingual extra kept as a no-op alias for back-compat with
 # `pip install mempalace[multilingual]` — these deps now ship in core.
 multilingual = []
+# Production local embedding models selected with
+# MEMPALACE_EMBEDDING_MODEL=bge-base|bge-large|nomic|mxbai. FastEmbed is
+# optional so the default MiniLM and embeddinggemma paths remain unchanged for
+# existing installs.
+fastembed = ["fastembed>=0.7,<1"]
 # Binary-format extraction for `mempalace mine --mode extract`. Per-format
 # transformer routing: striprtf for .rtf, MarkItDown for .pdf/.docx/.pptx/
 # .xlsx/.epub. MarkItDown requires Python ≥ 3.10 (env marker ensures it

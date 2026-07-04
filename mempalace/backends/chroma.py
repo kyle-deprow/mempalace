@@ -1895,13 +1895,12 @@ class ChromaBackend(BaseBackend):
         collection, so a reader that omits the argument silently gets the
         library default and its queries won't match the writer's vectors.
         """
-        try:
-            from ..embedding import get_embedding_function
+        from ..embedding import get_embedding_function
 
-            return get_embedding_function()
-        except Exception:
-            logger.exception("Failed to build embedding function; using chromadb default")
-            return None
+        ef = get_embedding_function()
+        if ef is None:
+            raise RuntimeError("embedding function resolver returned None")
+        return ef
 
     @staticmethod
     def _explain_ef_mismatch(error: Exception, palace_path: str) -> Optional[str]:
@@ -2129,8 +2128,7 @@ class ChromaBackend(BaseBackend):
         if options and isinstance(options, dict):
             hnsw_space = options.get("hnsw_space", hnsw_space)
 
-        ef = self._resolve_embedding_function()
-        ef_kwargs = {"embedding_function": ef} if ef is not None else {}
+        ef_kwargs = {"embedding_function": self._resolve_embedding_function()}
 
         if create:
             try:
@@ -2209,8 +2207,7 @@ class ChromaBackend(BaseBackend):
         self, palace_path: str, collection_name: str, hnsw_space: str = "cosine"
     ) -> ChromaCollection:
         """Create (not get-or-create) ``collection_name`` with the given HNSW space."""
-        ef = self._resolve_embedding_function()
-        ef_kwargs = {"embedding_function": ef} if ef is not None else {}
+        ef_kwargs = {"embedding_function": self._resolve_embedding_function()}
         collection = self._client(palace_path).create_collection(
             collection_name,
             metadata={

@@ -1,3 +1,6 @@
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 import mempalace.embedding as embedding
@@ -7,6 +10,40 @@ import mempalace.embedding as embedding
 def isolate_embedding_state(monkeypatch):
     monkeypatch.setattr(embedding, "_EF_CACHE", {})
     monkeypatch.setattr(embedding, "_WARNED", set())
+    monkeypatch.setattr(embedding, "_DIM_CACHE", {})
+
+
+def _install_fake_fastembed(monkeypatch):
+    class _FakeVector:
+        def __init__(self, values):
+            self._values = values
+
+        def tolist(self):
+            return self._values
+
+    class _FakeTextEmbedding:
+        instances = []
+
+        def __init__(self, model_name, **kwargs):
+            self.model_name = model_name
+            self.kwargs = kwargs
+            self.calls = []
+            self.instances.append(self)
+
+        def embed(self, input, batch_size=32):  # noqa: A002
+            self.calls.append(("embed", list(input), batch_size))
+            return [_FakeVector([1, 2, 3]) for _ in input]
+
+        def query_embed(self, input, batch_size=32):  # noqa: A002
+            self.calls.append(("query_embed", list(input), batch_size))
+            return [_FakeVector([4, 5, 6]) for _ in input]
+
+        def passage_embed(self, input, batch_size=32):  # noqa: A002
+            self.calls.append(("passage_embed", list(input), batch_size))
+            return [_FakeVector([7, 8, 9]) for _ in input]
+
+    monkeypatch.setitem(sys.modules, "fastembed", SimpleNamespace(TextEmbedding=_FakeTextEmbedding))
+    return _FakeTextEmbedding
 
 
 def test_auto_picks_cuda(monkeypatch):
@@ -133,6 +170,86 @@ def test_get_embedding_function_threads_cap_passed_to_embeddinggemma(monkeypatch
     embedding.get_embedding_function("cpu", "embeddinggemma")
 
     assert captured["threads"] == 4
+
+
+def test_unknown_embedding_model_raises_without_minilm_fallback(monkeypatch):
+    def fail_build_minilm():
+        raise AssertionError("MiniLM fallback should not be built for unknown models")
+
+    monkeypatch.setattr(embedding, "_build_ef_class", fail_build_minilm)
+    monkeypatch.setattr(
+        embedding, "_resolve_providers", lambda device: (["CPUExecutionProvider"], "cpu")
+    )
+
+    with pytest.raises(ValueError, match="unknown embedding_model 'bogus'"):
+        embedding.get_embedding_function("cpu", "bogus")
+
+    with pytest.raises(ValueError, match="unknown embedding_model 'bogus'"):
+        embedding.current_model_name("bogus")
+
+
+@pytest.mark.parametrize(
+    ("model", "fastembed_name", "ef_name"),
+    [
+        ("bge-base", "BAAI/bge-base-en-v1.5", "fastembed_bge_base"),
+        ("bge-large", "BAAI/bge-large-en-v1.5", "fastembed_bge_large"),
+        ("nomic", "nomic-ai/nomic-embed-text-v1.5", "fastembed_nomic"),
+        ("mxbai", "mixedbread-ai/mxbai-embed-large-v1", "fastembed_mxbai"),
+    ],
+)
+def test_fastembed_models_use_text_embedding_without_eager_download(
+    monkeypatch, model, fastembed_name, ef_name
+):
+    fake_text_embedding = _install_fake_fastembed(monkeypatch)
+    monkeypatch.setattr(
+        embedding, "_resolve_providers", lambda device: (["CPUExecutionProvider"], "cpu")
+    )
+    monkeypatch.setattr(embedding, "_resolve_intra_op_threads", lambda: 5)
+
+    ef = embedding.get_embedding_function("cpu", model)
+
+    assert isinstance(ef, embedding.FastEmbedTextEmbeddingFunction)
+    assert ef.name() == ef_name
+    assert fake_text_embedding.instances == []
+
+    assert ef(["alpha"]) == [[7.0, 8.0, 9.0]]
+    assert len(fake_text_embedding.instances) == 1
+    assert fake_text_embedding.instances[0].model_name == fastembed_name
+    assert fake_text_embedding.instances[0].kwargs == {
+        "providers": ["CPUExecutionProvider"],
+        "threads": 5,
+    }
+
+
+def test_fastembed_query_and_document_methods_use_fastembed_prefix_paths(monkeypatch):
+    fake_text_embedding = _install_fake_fastembed(monkeypatch)
+
+    ef = embedding.FastEmbedTextEmbeddingFunction(
+        "bge-base",
+        "BAAI/bge-base-en-v1.5",
+        batch_size=7,
+    )
+
+    assert ef.embed_query(["question"]) == [[4.0, 5.0, 6.0]]
+    assert ef.embed_documents(["document"]) == [[7.0, 8.0, 9.0]]
+    assert ef("bare string") == [[7.0, 8.0, 9.0]]
+    assert ef([]) == []
+
+    instance = fake_text_embedding.instances[0]
+    assert instance.calls == [
+        ("query_embed", ["question"], 7),
+        ("passage_embed", ["document"], 7),
+        ("passage_embed", ["bare string"], 7),
+    ]
+
+
+def test_fastembed_missing_dependency_raises_helpful_error(monkeypatch):
+    monkeypatch.setitem(sys.modules, "fastembed", None)
+
+    ef = embedding.FastEmbedTextEmbeddingFunction("nomic", "nomic-ai/nomic-embed-text-v1.5")
+
+    with pytest.raises(ImportError, match=r"mempalace\[fastembed\]"):
+        ef(["anything"])
 
 
 def test_minilm_ef_model_override_applies_thread_cap(monkeypatch):

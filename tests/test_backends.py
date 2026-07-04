@@ -1820,6 +1820,32 @@ def test_explain_ef_mismatch_returns_none_for_unrelated_errors():
     assert ChromaBackend._explain_ef_mismatch(err, "/tmp/palace.db") is None
 
 
+def test_resolve_embedding_function_propagates_configuration_errors(monkeypatch):
+    """Invalid embedding configuration must fail before ChromaDB can attach
+    its library default embedding function."""
+
+    def fail_build_embedding_function():
+        raise ValueError("unknown embedding_model 'bogus'")
+
+    monkeypatch.setattr(
+        "mempalace.embedding.get_embedding_function",
+        fail_build_embedding_function,
+    )
+
+    with pytest.raises(ValueError, match="unknown embedding_model 'bogus'"):
+        ChromaBackend._resolve_embedding_function()
+
+
+def test_resolve_embedding_function_rejects_none(monkeypatch):
+    """A resolver bug must not silently omit embedding_function= and let
+    ChromaDB attach its library default."""
+
+    monkeypatch.setattr("mempalace.embedding.get_embedding_function", lambda: None)
+
+    with pytest.raises(RuntimeError, match="resolver returned None"):
+        ChromaBackend._resolve_embedding_function()
+
+
 def test_get_collection_translates_ef_mismatch_to_helpful_error(tmp_path):
     """End-to-end: create a palace with the default EF, then try to read it
     with a different EF name and confirm we surface the rebuild-index hint."""

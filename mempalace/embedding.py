@@ -3,7 +3,7 @@
 Returns a ChromaDB-compatible embedding function bound to a user-selected
 ONNX Runtime execution provider.
 
-Two embedding models are available, selected via ``MEMPALACE_EMBEDDING_MODEL``
+Embedding models are selected via ``MEMPALACE_EMBEDDING_MODEL``
 or ``embedding_model`` in ``~/.mempalace/config.json``:
 
 * ``minilm`` (default) — ``all-MiniLM-L6-v2``, 384-dim, English-only training.
@@ -15,6 +15,11 @@ or ``embedding_model`` in ``~/.mempalace/config.json``:
   model is lazy-downloaded from HuggingFace on first use. Switching models
   on an existing palace requires ``mempalace repair rebuild-index``
   (different vector space).
+* ``bge-base`` — FastEmbed ``BAAI/bge-base-en-v1.5``, 768-dim, local ONNX.
+* ``bge-large`` — FastEmbed ``BAAI/bge-large-en-v1.5``, 1024-dim, local ONNX.
+* ``nomic`` — FastEmbed ``nomic-ai/nomic-embed-text-v1.5``, 768-dim, local ONNX.
+* ``mxbai`` — FastEmbed ``mixedbread-ai/mxbai-embed-large-v1``, 1024-dim,
+  local ONNX.
 
 Supported devices (env ``MEMPALACE_EMBEDDING_DEVICE`` or ``embedding_device``
 in ``~/.mempalace/config.json``):
@@ -220,6 +225,15 @@ _EMBEDDINGGEMMA_MAX_LEN = 2048
 _EMBEDDINGGEMMA_BATCH_SIZE = 32
 
 
+_FASTEMBED_MODELS = {
+    "bge-base": "BAAI/bge-base-en-v1.5",
+    "bge-large": "BAAI/bge-large-en-v1.5",
+    "nomic": "nomic-ai/nomic-embed-text-v1.5",
+    "mxbai": "mixedbread-ai/mxbai-embed-large-v1",
+}
+_SUPPORTED_EMBEDDING_MODELS = ("minilm", "embeddinggemma", *_FASTEMBED_MODELS)
+
+
 class EmbeddinggemmaONNX:
     """ChromaDB-compatible EF using embeddinggemma-300m ONNX (q8, MRL→384d).
 
@@ -360,6 +374,92 @@ class EmbeddinggemmaONNX:
         return self(input)
 
 
+class FastEmbedTextEmbeddingFunction:
+    """ChromaDB-compatible EF backed by FastEmbed ``TextEmbedding``.
+
+    FastEmbed remains an optional dependency: the package is imported lazily
+    only when one of the production FastEmbed model names is configured.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        fastembed_model_name: str,
+        batch_size: int = 32,
+        preferred_providers=None,
+        intra_op_num_threads: int = 0,
+    ):
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        self._model_name = model_name
+        self._fastembed_model_name = fastembed_model_name
+        self._batch_size = batch_size
+        self._providers = list(preferred_providers) if preferred_providers else None
+        self._intra_op_num_threads = intra_op_num_threads
+        self._model = None
+        self._load_lock = threading.Lock()
+
+    def name(self) -> str:
+        return f"fastembed_{self._model_name.replace('-', '_')}"
+
+    def _lazy_load(self):
+        if self._model is not None:
+            return self._model
+        with self._load_lock:
+            if self._model is not None:
+                return self._model
+            try:
+                from fastembed import TextEmbedding
+            except ImportError as e:
+                raise ImportError(
+                    f"embedding_model={self._model_name!r} requires FastEmbed. "
+                    "Install it with: pip install 'mempalace[fastembed]'"
+                ) from e
+
+            kwargs = {"model_name": self._fastembed_model_name}
+            if self._providers:
+                kwargs["providers"] = self._providers
+            if self._intra_op_num_threads and self._intra_op_num_threads > 0:
+                kwargs["threads"] = self._intra_op_num_threads
+            self._model = TextEmbedding(**kwargs)
+            return self._model
+
+    def _embed_with(self, method_name: str, input: str | list[str] | None) -> list[list[float]]:  # noqa: A002
+        if isinstance(input, str):
+            input = [input]
+        if input is None or len(input) == 0:
+            return []
+
+        model = self._lazy_load()
+        method = getattr(model, method_name, None) or model.embed
+        vectors = method(input, batch_size=self._batch_size)
+        out: list[list[float]] = []
+        for vector in vectors:
+            if hasattr(vector, "tolist"):
+                vector = vector.tolist()
+            out.append([float(value) for value in vector])
+        return out
+
+    def __call__(self, input: str | list[str] | None) -> list[list[float]]:  # noqa: A002
+        return self._embed_with("passage_embed", input)
+
+    def embed_query(self, input: list[str]) -> list[list[float]]:  # noqa: A002
+        """Embed query documents (ChromaDB EF protocol)."""
+        return self._embed_with("query_embed", input)
+
+    def embed_documents(self, input: list[str]) -> list[list[float]]:  # noqa: A002
+        """Embed a batch of documents (ChromaDB EF protocol)."""
+        return self._embed_with("passage_embed", input)
+
+
+def _resolve_model_name(model: Optional[str]) -> str:
+    name = "minilm" if model is None else str(model).strip().lower()
+    if name not in _SUPPORTED_EMBEDDING_MODELS:
+        supported = ", ".join(_SUPPORTED_EMBEDDING_MODELS)
+        raise ValueError(f"unknown embedding_model {name!r}; supported values: {supported}")
+    return name
+
+
 def get_embedding_function(device: Optional[str] = None, model: Optional[str] = None):
     """Return a cached embedding function for the requested device + model.
 
@@ -377,6 +477,7 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
         if model is None:
             model = cfg.embedding_model
 
+    model = _resolve_model_name(model)
     providers, effective = _resolve_providers(device)
     cache_key = (model, tuple(providers))
     cached = _EF_CACHE.get(cache_key)  # lock-free fast path; dict.get is GIL-atomic
@@ -390,10 +491,18 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
         threads = _resolve_intra_op_threads()
         if model == "embeddinggemma":
             ef = EmbeddinggemmaONNX(preferred_providers=providers, intra_op_num_threads=threads)
-        else:
-            # Default: minilm (or anything we don't recognize — back-compat win).
+        elif model in _FASTEMBED_MODELS:
+            ef = FastEmbedTextEmbeddingFunction(
+                model,
+                _FASTEMBED_MODELS[model],
+                preferred_providers=providers,
+                intra_op_num_threads=threads,
+            )
+        elif model == "minilm":
             ef_cls = _build_ef_class()
             ef = ef_cls(preferred_providers=providers, intra_op_num_threads=threads)
+        else:  # pragma: no cover - _resolve_model_name rejects this before construction.
+            raise AssertionError(f"unhandled embedding_model {model!r}")
 
         _EF_CACHE[cache_key] = ef
     logger.info(
@@ -432,10 +541,10 @@ def current_model_name(model: Optional[str] = None) -> str:
     ``name()`` (which is spoofed to ``"default"`` for ChromaDB compatibility).
     """
     if model is not None:
-        return str(model).strip().lower()
+        return _resolve_model_name(model)
     from .config import MempalaceConfig
 
-    return MempalaceConfig().embedding_model
+    return _resolve_model_name(MempalaceConfig().embedding_model)
 
 
 def probe_dimension(device: Optional[str] = None, model: Optional[str] = None) -> int:
